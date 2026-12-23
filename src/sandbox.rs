@@ -26,10 +26,11 @@ use bytes::Bytes;
 use http::uri::{Authority, Scheme};
 use http_body_util::BodyExt;
 
-use wasmtime::{Config, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi_http::{RequestOptions, WasiBody, WasiHttpHooks};
 
 use crate::Error;
+use crate::extension::Options;
 use crate::manifest::Manifest;
 
 /// The manifest capability that grants outgoing HTTP.
@@ -185,26 +186,33 @@ pub(crate) struct Sandbox {
     limits: Limits,
     network: bool,
     routes: Routes,
+    #[cfg(feature = "pulley")]
+    pulley: bool,
 }
 
 impl Sandbox {
-    /// Grant what `manifest` declares, under `limits`.
-    pub(crate) fn new(manifest: &Manifest, limits: Limits) -> Self {
+    /// Grant what the manifest declares under the host's execution policy.
+    pub(crate) fn new(manifest: &Manifest, options: &Options) -> Self {
         Self {
-            limits,
+            limits: options.limits,
             network: manifest.capabilities.get(NETWORK).copied().unwrap_or(false),
-            routes: Routes::default(),
+            routes: options.routes.clone(),
+            #[cfg(feature = "pulley")]
+            pulley: options.pulley,
         }
     }
 
-    /// Send requests for routed hosts where `routes` says.
-    pub(crate) fn routed(self, routes: Routes) -> Self {
-        Self { routes, ..self }
-    }
-
-    /// Turn on the engine features the limits rely on.
-    pub(crate) fn configure(&self, config: &mut Config) {
-        config.consume_fuel(true);
+    /// Build the engine used by all extension worlds, with fuel enabled.
+    pub(crate) fn engine(&self) -> Result<Engine, Error> {
+        let mut config = Config::new();
+        config.wasm_component_model(true).consume_fuel(true);
+        #[cfg(feature = "pulley")]
+        if self.pulley {
+            // Pulley bytecode must match the host's pointer width and byte order.
+            let suffix = if cfg!(target_endian = "big") { "be" } else { "" };
+            config.target(&format!("pulley{}{suffix}", usize::BITS))?;
+        }
+        Ok(Engine::new(&config)?)
     }
 
     /// The per-store guard: the memory limiter and the network grant.
@@ -317,7 +325,7 @@ fn answered(answer: Arc<dyn Answer>, request: http::Request<WasiBody>) -> Sent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wasmtime::{Engine, Instance, Module};
+    use wasmtime::{Instance, Module};
 
     struct Host(Guard);
 
@@ -348,10 +356,12 @@ mod tests {
             .unwrap()
     }
 
+    fn limited(limits: Limits) -> Sandbox {
+        Sandbox::new(&manifest(None), &Options::default().limits(limits))
+    }
+
     async fn instance(sandbox: &Sandbox) -> (Store<Host>, Instance) {
-        let mut config = Config::new();
-        sandbox.configure(&mut config);
-        let engine = Engine::new(&config).unwrap();
+        let engine = sandbox.engine().unwrap();
         let module = Module::new(&engine, GUEST).unwrap();
         let mut store = Store::new(&engine, Host(sandbox.guard()));
         sandbox.arm(&mut store).unwrap();
@@ -359,9 +369,28 @@ mod tests {
         (store, instance)
     }
 
+    #[test]
+    fn default_options_preserve_the_host_engine() {
+        let engine = Sandbox::new(&manifest(None), &Options::default()).engine().unwrap();
+        assert_eq!(engine.is_pulley(), Engine::default().is_pulley());
+    }
+
+    #[cfg(feature = "pulley")]
+    #[tokio::test]
+    async fn pulley_runs_the_guest_under_the_host_limits() {
+        let options = Options::default().limits(Limits::default().fuel(10_000)).pulley();
+        let sandbox = Sandbox::new(&manifest(None), &options);
+        let (mut store, instance) = instance(&sandbox).await;
+        assert!(store.engine().is_pulley());
+        assert_eq!(store.get_fuel().unwrap(), 10_000);
+        let spin = instance.get_typed_func::<(), ()>(&mut store, "spin").unwrap();
+        let error = spin.call_async(&mut store, ()).await.unwrap_err();
+        assert_eq!(error.downcast_ref::<wasmtime::Trap>(), Some(&wasmtime::Trap::OutOfFuel));
+    }
+
     #[tokio::test]
     async fn a_spinning_guest_runs_out_of_fuel() {
-        let sandbox = Sandbox::new(&manifest(None), Limits::default().fuel(5_000_000));
+        let sandbox = limited(Limits::default().fuel(5_000_000));
         let (mut store, instance) = instance(&sandbox).await;
         let spin = instance.get_typed_func::<(), ()>(&mut store, "spin").unwrap();
         let error = spin.call_async(&mut store, ()).await.unwrap_err();
@@ -371,7 +400,7 @@ mod tests {
     #[tokio::test]
     async fn a_spinning_guest_meets_its_deadline() {
         let limits = Limits::default().fuel(u64::MAX).deadline(Duration::from_millis(50));
-        let sandbox = Sandbox::new(&manifest(None), limits);
+        let sandbox = limited(limits);
         let (mut store, instance) = instance(&sandbox).await;
         let spin = instance.get_typed_func::<(), ()>(&mut store, "spin").unwrap();
         let outcome = sandbox
@@ -384,7 +413,7 @@ mod tests {
 
     #[tokio::test]
     async fn memory_cannot_grow_past_the_limit() {
-        let sandbox = Sandbox::new(&manifest(None), Limits::default().memory(2 * 65536));
+        let sandbox = limited(Limits::default().memory(2 * 65536));
         let (mut store, instance) = instance(&sandbox).await;
         let small = instance.get_typed_func::<(), i32>(&mut store, "small").unwrap();
         assert_eq!(
@@ -401,7 +430,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuel_restores_the_budget() {
-        let sandbox = Sandbox::new(&manifest(None), Limits::default().fuel(1_000));
+        let sandbox = limited(Limits::default().fuel(1_000));
         let (mut store, _instance) = instance(&sandbox).await;
         store.set_fuel(0).unwrap();
         sandbox.refuel(&mut store).unwrap();
@@ -410,10 +439,11 @@ mod tests {
 
     #[test]
     fn network_follows_the_manifest() {
-        assert!(Sandbox::new(&manifest(Some(true)), Limits::default()).network);
-        assert!(!Sandbox::new(&manifest(Some(false)), Limits::default()).network);
+        let options = Options::default();
+        assert!(Sandbox::new(&manifest(Some(true)), &options).network);
+        assert!(!Sandbox::new(&manifest(Some(false)), &options).network);
         assert!(
-            !Sandbox::new(&manifest(None), Limits::default()).network,
+            !Sandbox::new(&manifest(None), &options).network,
             "undeclared means denied"
         );
     }

@@ -15,8 +15,8 @@ use tar::Archive;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::host_data::DataRegistry;
-use crate::sandbox::{Limits, Routes};
 use crate::manifest::{Manifest, RawManifest};
+use crate::sandbox::{Limits, Routes};
 use crate::wasm::{self, Request};
 use crate::{Error, ManifestTool, block, data, formula};
 
@@ -49,15 +49,25 @@ pub struct Extension {
 /// How a host runs an extension: the host data a `full-extension` can
 /// stream from, the sandbox's limits, and where its requests for routed
 /// hosts go. The default exposes no host data, applies the default
-/// [`Limits`] and routes nothing.
+/// [`Limits`], routes nothing and uses Wasmtime's default execution mode.
 #[derive(Clone, Default)]
 pub struct Options {
     pub(crate) data: DataRegistry,
     pub(crate) limits: Limits,
     pub(crate) routes: Routes,
+    #[cfg(feature = "pulley")]
+    pub(crate) pulley: bool,
 }
 
 impl Options {
+    /// Interpret this extension using Wasmtime's Pulley bytecode on hosts
+    /// that restrict executable memory. Enabling the `pulley` Cargo feature
+    /// alone leaves Wasmtime's default execution mode unchanged.
+    #[cfg(feature = "pulley")]
+    pub fn pulley(self) -> Self {
+        Self { pulley: true, ..self }
+    }
+
     /// Expose `data` to an extension loaded against `full-extension`.
     pub fn data(self, data: DataRegistry) -> Self {
         Self { data, ..self }

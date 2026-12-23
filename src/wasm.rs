@@ -11,7 +11,7 @@ use std::sync::Arc;
 use emporium_core::{block, data, event, formula, plan, tool};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use wasmtime::component::{Component, Linker, ResourceTable};
-use wasmtime::{Config, Engine, Store};
+use wasmtime::{Engine, Store};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
@@ -571,8 +571,8 @@ pub(crate) async fn spawn_worker(
         other => return Err(Error::UnsupportedWorld(other.to_string())),
     };
 
-    let crate::extension::Options { data, limits, routes } = options;
-    let sandbox = Sandbox::new(&manifest, limits).routed(routes);
+    let sandbox = Sandbox::new(&manifest, &options);
+    let data = options.data;
 
     let (meta_tx, meta_rx) = oneshot::channel::<Result<WorkerBootstrap, Error>>();
     let (req_tx, req_rx) = mpsc::unbounded_channel::<Request>();
@@ -1088,17 +1088,14 @@ async fn initialize_data(
 }
 
 /// Compile the component and build the wasmtime store with shared WASI/HTTP
-/// + host-events context. Used by both world-specific initialization paths.
+/// + host-events context for every extension world.
 fn prepare_component(
     sandbox: &Sandbox,
     wasm_bytes: &[u8],
     event_tx: broadcast::Sender<event::Event>,
     data: crate::host_data::DataRegistry,
 ) -> Result<(Engine, Component, Store<State>), Error> {
-    let mut cfg = Config::new();
-    cfg.wasm_component_model(true);
-    sandbox.configure(&mut cfg);
-    let engine = Engine::new(&cfg)?;
+    let engine = sandbox.engine()?;
     let component = Component::new(&engine, wasm_bytes)?;
 
     let wasi = WasiCtxBuilder::new().inherit_stderr().inherit_stdout().build();
@@ -1940,6 +1937,7 @@ mod tests {
     use super::*;
     use block_bindings::exports::emporium::extensions::block_provider as wit_block_provider;
     use tool_bindings::exports::emporium::extensions::tool_provider as wit_tool_provider;
+    use wasmtime::Config;
 
     #[test]
     fn from_tool_info_round_trip() {

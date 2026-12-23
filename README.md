@@ -85,6 +85,11 @@ registry.register("resource-id", schema, rows);
 let ext = Extension::load_with("ext.empkg", json!({}), Options::default().data(registry)).await?;
 ```
 
+On a host that restricts executable memory, enable the `pulley` Cargo
+feature and pass `Options::default().pulley()` to `Extension::load_with`
+or `Extension::from_bytes_with`. Wasmtime interprets that extension as
+Pulley bytecode. Other loads keep the host's default execution mode.
+
 A test can send an extension's requests for its API host to a server in
 its own process with `Options::routes`. The route keeps the path and query
 and replaces the scheme and host, so an extension that always calls HTTPS
